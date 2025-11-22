@@ -1,12 +1,24 @@
 version: "3.9"
 
 services:
+  mongodb:
+    image: mongo:7.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    environment:
+      - MONGO_INITDB_DATABASE=smu_career_fair
+    restart: always
+
   gateway:
     build: ./gateway
     container_name: gateway
     ports:
       - "8000:8000"
     depends_on:
+      - mongodb
       - auth-service
       - n8n-mock-service
       - python-mock-service
@@ -17,6 +29,12 @@ services:
     container_name: auth-service
     ports:
       - "8001:8001"
+    environment:
+      - MONGODB_URL=mongodb://mongodb:27017
+      - DATABASE_NAME=smu_career_fair
+      - SECRET_KEY=your-super-secret-key-change-in-production
+    depends_on:
+      - mongodb
     restart: always
 
   n8n-mock-service:
@@ -36,3 +54,6 @@ services:
     ports:
       - "8002:8002"
     restart: always
+
+volumes:
+  mongodb_data:

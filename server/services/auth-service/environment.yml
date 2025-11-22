@@ -6,6 +6,12 @@ dependencies:
   - fastapi
   - uvicorn
   - pydantic
-  - python-jose
-  - passlib
-  - bcrypt
+  - pymongo
+  - python-multipart
+  - email-validator
+  - pip
+  - pip:
+      - motor
+      - python-jose[cryptography]
+      - passlib[bcrypt]
+      - bcrypt==4.0.1
