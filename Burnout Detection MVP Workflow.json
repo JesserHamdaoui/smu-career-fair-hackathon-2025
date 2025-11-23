@@ -1,0 +1,737 @@
+{
+  "name": "Burnout Detection MVP Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "search",
+        "query": "=in:#social after:{{ Math.floor(Date.now() / 1000) - 1800 }}\nin:#nouveau-canal after:{{ Math.floor(Date.now() / 1000) - 1800 }}\nin:#tous-fiction-company after:{{ Math.floor(Date.now() / 1000) - 1800 }}\n",
+        "returnAll": true,
+        "options": {
+          "searchChannel": [
+            "tous-fiction-company",
+            "social",
+            "nouveau-canal"
+          ]
+        }
+      },
+      "id": "e58881b1-27d0-4661-bd37-6f6d06327a71",
+      "name": "Slack Fetch Messages",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [
+        -3088,
+        -912
+      ],
+      "webhookId": "4e0e3eff-ca85-414d-b2f9-7ae4ac3e6ce2",
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "6xaRxm4bbMeP8J71",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "filters": {}
+      },
+      "id": "3625699e-4b87-41af-9c78-162e835eab25",
+      "name": "Gmail Fetch",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        -3088,
+        -720
+      ],
+      "webhookId": "a2d06c8e-1bcb-42e3-a2f5-1c79f16cef91"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// SCRIPT 2: PREPROCESS\n// ============================================\n// Use this in a Code node after Dummy Data Generator or Merge\n// Cleans and normalizes messages from all sources\n\nfunction preprocessMessages() {\n  const items = $input.all();\n  \n  function cleanText(text) {\n    if (!text) return \"\";\n    // Remove excessive whitespace\n    text = text.replace(/\\s+/g, ' ').trim();\n    // Remove URLs\n    text = text.replace(/http\\S+/g, '');\n    return text;\n  }\n\n  function normalizeTimestamp(ts) {\n    if (!ts) return new Date().toISOString();\n    \n    // Handle Unix timestamp (Slack ts format)\n    if (typeof ts === 'string' && ts.includes('.')) {\n      const unixTime = parseFloat(ts);\n      if (!isNaN(unixTime)) {\n        return new Date(unixTime * 1000).toISOString();\n      }\n    }\n    \n    // Handle ISO string\n    try {\n      return new Date(ts).toISOString();\n    } catch (e) {\n      return new Date().toISOString();\n    }\n  }\n\n  const output = [];\n\n  for (const item of items) {\n    const data = item.json;\n    \n    // Determine source\n    let source = data.source || 'unknown';\n    if (!data.source) {\n      if (data.channel || data.ts) {\n        source = 'slack';\n      } else if (data.subject && data.from) {\n        source = 'email';\n      } else if (data.key && data.fields) {\n        source = 'jira';\n      }\n    }\n    \n    // Extract common fields\n    const processed = {\n      source: source,\n      timestamp: normalizeTimestamp(data.ts || data.date || data.fields?.updated),\n      user_id: data.user || data.from || data.fields?.assignee?.emailAddress || 'unknown',\n      raw_data: data\n    };\n    \n    // Source-specific cleaning\n    if (source === 'slack') {\n      processed.text = cleanText(data.text || '');\n      processed.channel = data.channel || '';\n      processed.thread_ts = data.thread_ts || null;\n      processed.subject = '';\n      \n    } else if (source === 'email') {\n      processed.text = cleanText(data.bodyPlain || data.body || '');\n      processed.subject = cleanText(data.subject || '');\n      processed.to = data.to || '';\n      processed.cc = data.cc || [];\n      processed.channel = '';\n      processed.thread_ts = data.threadId || null;\n      \n    } else if (source === 'jira') {\n      processed.text = cleanText(data.fields?.description || '');\n      processed.subject = cleanText(data.fields?.summary || '');\n      processed.issue_key = data.key || '';\n      processed.priority = data.fields?.priority?.name || 'Medium';\n      processed.status = data.fields?.status?.name || 'Unknown';\n      processed.assignee = data.fields?.assignee?.displayName || '';\n      processed.channel = '';\n      processed.thread_ts = null;\n    }\n    \n    output.push({json: processed});\n  }\n\n  return output;\n}\n\n// Execute and return\nreturn preprocessMessages();\n"
+      },
+      "id": "b534a20f-78b5-492e-8a93-6e54648ad63f",
+      "name": "Preprocess",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1872,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// SCRIPT 3: FEATURE EXTRACTION (FINAL CLEAN VERSION)\n// ============================================\n\nfunction extractFeatures() {\n  const items = $input.all();\n\n  const STRESS_KEYWORDS = [\n    'urgent','asap','immediately','critical','emergency','overloaded',\n    'overwhelmed','deadline','pressure','stressed','struggling','help',\n    'blocked','stuck','behind','late','rush','quickly'\n  ];\n\n  const NEG = [\n    'frustrated','angry','upset','confused','worried','concerned',\n    'difficult','hard','impossible',\"can't\",\"won't work\",'issue',\n    'problem','error','failed','broken'\n  ];\n\n  const POS = [\n    'great','excellent','thanks','appreciate','good job','well done',\n    'perfect','awesome','love','happy','successful','completed',\n    'fixed','resolved','working'\n  ];\n\n  function sentiment(text){\n    if(!text) return 0;\n    text = text.toLowerCase();\n    let pos=0, neg=0;\n\n    POS.forEach(w=>{ if(text.includes(w)) pos++; });\n    NEG.forEach(w=>{ if(text.includes(w)) neg++; });\n\n    if(pos+neg===0) return 0;\n    return parseFloat(((pos-neg)/(pos+neg)).toFixed(3));\n  }\n\n  function urgency(text, priority=null){\n    if(!text) return {score:0,keywords:[]};\n    text = text.toLowerCase();\n\n    const found=[];\n    STRESS_KEYWORDS.forEach(w=>{\n      if(text.includes(w)) found.push(w);\n    });\n\n    let score = Math.min(found.length/5, 1);\n\n    const boost = {Highest:0.3, High:0.2, Medium:0.1, Low:0};\n    if(priority && boost[priority]) score += boost[priority];\n    score = Math.min(score,1);\n\n    return {\n      score: parseFloat(score.toFixed(3)),\n      keywords: found\n    };\n  }\n\n  function afterHours(ts){\n    try{\n      const d = new Date(ts);\n      const day = d.getDay();\n      const h = d.getHours();\n      if(day===0||day===6) return true;\n      if(h<9||h>=18) return true;\n      return false;\n    }catch{ return false; }\n  }\n\n  function pressure(source){\n    if(source===\"email\") return 0.3;\n    if(source===\"slack\") return 0.1;\n    return 0;\n  }\n\n  const out=[];\n\n  for(const item of items){\n    const d = item.json;\n\n    // Only use subject for analysis\n    const text = d.subject || \"\";\n\n    const urg = urgency(text, d.priority);\n\n    // CLEAN OBJECT (ONLY FIELDS YOU WANT)\n    const clean = {\n      user_id: d.user_id,\n      source: d.source,\n      timestamp: d.timestamp,\n      subject: d.subject || \"\",\n      sentiment_score: sentiment(text),\n      urgency_score: urg.score,\n      urgency_keywords: urg.keywords,\n      after_hours: afterHours(d.timestamp),\n      response_pressure: pressure(d.source),\n      is_high_priority: (d.priority===\"Highest\" || d.priority===\"High\")\n    };\n\n    out.push({json: clean});\n  }\n\n  return out;\n}\n\nreturn extractFeatures();"
+      },
+      "id": "e437cacb-b9fc-4687-bd34-aa5e1017f8a9",
+      "name": "Feature Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1584,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "function aggregatePerUser() {\n  const items = $input.all();\n  const users = {};\n\n  // Group messages by user & source\n  for (const item of items) {\n    const d = item.json;\n    const id = d.user_id;\n\n    if (!id) continue;\n\n    if (!users[id]) {\n      users[id] = {\n        user_id: id,\n        time_window_minutes: 30,\n        messages: { slack: [], email: [], jira: [] }\n      };\n    }\n\n    if (users[id].messages[d.source]) {\n      users[id].messages[d.source].push(d);\n    }\n  }\n\n  const output = [];\n\n  for (const userId in users) {\n    const u = users[userId];\n\n    const all = [\n      ...u.messages.slack,\n      ...u.messages.email,\n      ...u.messages.jira\n    ];\n\n    if (all.length === 0) continue;\n\n    let sentiment=0, urgency=0, pressure=0;\n    let afterHours=0, highUrg=0, highPrio=0;\n\n    const kw = new Set();\n\n    all.forEach(m=>{\n      sentiment += m.sentiment_score;\n      urgency += m.urgency_score;\n      pressure += m.response_pressure;\n\n      if(m.after_hours) afterHours++;\n      if(m.urgency_score>0.6) highUrg++;\n      if(m.is_high_priority) highPrio++;\n\n      m.urgency_keywords.forEach(k=>kw.add(k));\n    });\n\n    const total = all.length;\n\n    const result = {\n      user_id: userId,\n      time_window_minutes: 30,\n\n      total_messages: total,\n      slack_count: u.messages.slack.length,\n      email_count: u.messages.email.length,\n      jira_count: u.messages.jira.length,\n\n      avg_sentiment: parseFloat((sentiment/total).toFixed(3)),\n      avg_urgency: parseFloat((urgency/total).toFixed(3)),\n      avg_response_pressure: parseFloat((pressure/total).toFixed(3)),\n\n      after_hours_count: afterHours,\n      after_hours_ratio: parseFloat((afterHours/total).toFixed(3)),\n      high_urgency_message_count: highUrg,\n      high_urgency_ratio: parseFloat((highUrg/total).toFixed(3)),\n      high_priority_tasks: highPrio,\n\n      urgency_keywords_found: Array.from(kw),\n\n      // CLEAN messages only\n      detailed_messages: all,\n\n      summary: {\n        sources_used: [\n          u.messages.slack.length ? \"slack\" : null,\n          u.messages.email.length ? \"email\" : null,\n          u.messages.jira.length ? \"jira\" : null\n        ].filter(Boolean)\n      }\n    };\n\n    output.push({json: result});\n  }\n\n  // Sort by burnout risk\n  output.sort((a,b)=>{\n    const A = (a.json.avg_urgency*0.4)+(a.json.after_hours_ratio*0.3)+(-a.json.avg_sentiment*0.3);\n    const B = (b.json.avg_urgency*0.4)+(b.json.after_hours_ratio*0.3)+(-b.json.avg_sentiment*0.3);\n    return B-A;\n  });\n\n  return output;\n}\n\nreturn aggregatePerUser();"
+      },
+      "id": "409b1168-6404-41d5-b663-73779b0ed57a",
+      "name": "Aggregate Per User",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1328,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "=\nYou are a Burnout Risk Assessment Agent. Analyze employee communication patterns to detect burnout risk.\n\nINPUT: JSON with aggregated user metrics (messages, sentiment, after-hours activity, urgency)\n\nOUTPUT: JSON only, no explanation:\n{\n  \"burnout_risk_score\": 0.0-1.0,\n  \"confidence\": 0.0-1.0,\n  \"primary_indicators\": [\"indicator1\", \"indicator2\"],\n  \"reasoning\": \"brief explanation\"\n}\n\nSCORING CRITERIA:\n- High after-hours activity (>30% of messages) → +0.2\n- Consistently negative sentiment (<-0.3) → +0.2\n- High urgency levels (>0.6 avg) → +0.2\n- Excessive message volume (>50 per 30min) → +0.2\n- Combination of negative sentiment + after-hours → +0.2 bonus\n\nReturn ONLY valid JSON.\n```\n\n**User Prompt Template:**\n```\nAnalyze this employee's data from the last 30 minutes:\n\n{{$json}}\n\nCalculate burnout_risk_score (0-1) based on the criteria.\n"
+        }
+      },
+      "id": "7d68a3b2-62cf-4301-975f-cd1a9070c085",
+      "name": "Burnout Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1056,
+        -848
+      ],
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "\nYou are a Productivity Trend Agent. Assess productivity indicators from communication patterns.\n\nINPUT: JSON with user metrics\n\nOUTPUT: JSON only:\n{\n  \"productivity_score\": 0.0-1.0,\n  \"trend\": \"increasing|stable|declining\",\n  \"confidence\": 0.0-1.0,\n  \"key_factors\": [\"factor1\", \"factor2\"]\n}\n\nSCORING CRITERIA:\n- Task completion rate (closed Jira issues) → positive\n- Response time and engagement → positive\n- Message coherence and clarity → positive\n- After-hours work → slight negative (sustainability concern)\n- High urgency without resolution → negative\n\nHigher score = better productivity. Base on 0.5 and adjust."
+        }
+      },
+      "id": "2d1df3ba-e7f3-4580-b882-4c7d2f1e4ad8",
+      "name": "Productivity Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1056,
+        -544
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You are a Stress Language Detection Agent. Identify stress indicators in communication.\n\nINPUT: JSON with messages and sentiment data\n\nOUTPUT: JSON only:\n{\n  \"stress_level\": 0.0-1.0,\n  \"stress_indicators_found\": [\"keyword1\", \"keyword2\"],\n  \"message_examples\": [\"excerpt1\", \"excerpt2\"],\n  \"linguistic_patterns\": [\"pattern1\", \"pattern2\"]\n}\n\nDETECT:\n- Urgency keywords (urgent, ASAP, critical)\n- Frustration language (can't, won't work, struggling)\n- Help-seeking (need help, stuck, blocked)\n- Time pressure (deadline, late, behind)\n- Emotional intensity (excessive punctuation, caps)\n\nReturn counts and severity."
+        }
+      },
+      "id": "57b75f82-3cde-492b-88a7-250190797e89",
+      "name": "Stress Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1040,
+        -352
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You are a helpful assistantYou are a Communication Patterns Agent. Analyze communication health and balance.\n\nINPUT: JSON with message distribution across channels\n\nOUTPUT: JSON only:\n{\n  \"communication_health_score\": 0.0-1.0,\n  \"balance_score\": 0.0-1.0,\n  \"patterns\": {\n    \"response_rate\": 0.0-1.0,\n    \"channel_diversity\": 0.0-1.0,\n    \"collaboration_indicators\": 0.0-1.0\n  },\n  \"concerns\": [\"concern1\", \"concern2\"]\n}\n\nASSESS:\n- Channel balance (not over-reliant on one channel)\n- Response patterns (responsive but not overwhelmed)\n- Thread participation (collaborative vs isolated)\n- Email overload (>30 emails in 30min = concern)\n\nHealthy communication = 0.7+"
+        }
+      },
+      "id": "b30a0310-ee6a-43ba-a481-b50d665eedcd",
+      "name": "Communication Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1056,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "You are a Collaboration Graph Agent. Evaluate teamwork and isolation indicators.\n\nINPUT: JSON with message metadata (threads, CCs, channels)\n\nOUTPUT: JSON only:\n{\n  \"collaboration_score\": 0.0-1.0,\n  \"isolation_risk\": 0.0-1.0,\n  \"interaction_metrics\": {\n    \"thread_participation_rate\": 0.0-1.0,\n    \"cross_channel_presence\": 0.0-1.0,\n    \"cc_network_size\": 0-100\n  },\n  \"team_health\": \"healthy|at-risk|isolated\"\n}\n\nINDICATORS:\n- Thread participation → positive collaboration\n- Multiple channels → good integration\n- CC lists → network connections\n- Solo work patterns → isolation risk\n- No responses to others → concern\n\nLow collaboration + high workload = burnout risk."
+        }
+      },
+      "id": "70641666-7fa5-4eab-9a55-e499544e5a20",
+      "name": "Collaboration Graph Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1056,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "options": {
+          "systemMessage": "\n\nYou are an Invisible Workload Detection Agent. Your role is to identify work activities that are not captured in formal project tracking systems (Jira), which can lead to burnout and workload underestimation.\n\n## INPUT FORMAT\nYou will receive a JSON object containing aggregated metrics for ONE employee over a 30-minute window:\n- Message counts (slack_count, email_count, jira_count)\n- Context switching metrics (unique_channels, unique_threads, unique_projects)\n- Work patterns (after_hours_count, context_switch_score)\n- Communication metrics (avg_urgency, avg_sentiment)\n\n## OUTPUT FORMAT\nReturn ONLY a valid JSON object with this EXACT structure (no additional text, no markdown):\n\n```json\n{\n  \"invisible_workload_score\": 0.75,\n  \"confidence\": 0.85,\n  \"hidden_work_indicators\": {\n    \"untracked_discussions\": 18,\n    \"context_switching_severity\": 0.80,\n    \"interrupt_frequency\": 0.65\n  },\n  \"gap_ratio\": 7.33,\n  \"severity_level\": \"high\",\n  \"key_findings\": [\n    \"High communication volume (22 messages) with minimal task tracking (3 Jira updates)\",\n    \"Employee switching between 3 channels and 2 projects within 30 minutes\",\n    \"After-hours work not reflected in formal systems\"\n  ],\n  \"recommendations\": [\n    \"Create Jira tickets for ongoing Slack discussions in #engineering\",\n    \"Consolidate related work into focused time blocks\",\n    \"Review if after-hours work needs to be tracked\"\n  ]\n}\n```\n\n## CALCULATION METHODOLOGY\n\n### 1. GAP RATIO (Primary Metric)\n```\ngap_ratio = (slack_count + email_count) / max(jira_count, 1)\n```\n**Interpretation:**\n- gap_ratio < 3: Well-tracked workload\n- gap_ratio 3-7: Moderate invisible work\n- gap_ratio 7-15: High invisible work\n- gap_ratio > 15: Critical invisible work\n\n### 2. INVISIBLE WORKLOAD SCORE (0.0 - 1.0)\nCalculate using weighted formula:\n\n**Base Score from Gap Ratio:**\n- base_score = min(gap_ratio / 20, 0.60)\n\n**Context Switching Component (+0.0 to +0.25):**\n- Use provided context_switch_score directly\n- weight = context_switch_score * 0.25\n\n**After-Hours Component (+0.0 to +0.15):**\n- If after_hours_count > 0: add (after_hours_count / total_messages) * 0.15\n\n**Total Score:**\n```\ninvisible_workload_score = min(base_score + context_weight + after_hours_weight, 1.0)\n```\n\nRound to 2 decimal places.\n\n### 3. HIDDEN WORK INDICATORS\n\n**untracked_discussions:**\n```\nuntracked_discussions = max(0, (slack_count + email_count) - (jira_count * 3))\n```\nReasoning: Assume 3 messages per tracked task is normal. Excess indicates untracked work.\n\n**context_switching_severity:**\nUse the provided context_switch_score directly (already 0.0-1.0).\n\n**interrupt_frequency:**\n```\ninterrupt_frequency = min((slack_count / max(total_messages, 1)) * 1.5, 1.0)\n```\nReasoning: High Slack volume relative to total indicates frequent interruptions.\n\n### 4. SEVERITY LEVEL\nBased on invisible_workload_score:\n- 0.0-0.3: \"low\"\n- 0.3-0.6: \"moderate\"\n- 0.6-0.8: \"high\"\n- 0.8-1.0: \"critical\"\n\n### 5. CONFIDENCE SCORE (0.0 - 1.0)\n```\nconfidence = 0.7 (base)\n+ 0.1 if total_messages >= 10 (sufficient data)\n+ 0.1 if jira_count > 0 (baseline exists)\n+ 0.1 if gap_ratio clear pattern (>5 or <2)\n```\n\n## KEY FINDINGS (Array of 2-4 strings)\n\nGenerate concise, specific observations. Include:\n\n1. **Gap Ratio Finding** (always include):\n   - If gap_ratio > 10: \"Very high communication volume (X messages) with minimal task tracking (Y Jira updates)\"\n   - If gap_ratio 5-10: \"High communication volume (X messages) with low task tracking (Y Jira updates)\"\n   - If gap_ratio < 5: \"Communication volume appears proportional to tracked work\"\n\n2. **Context Switching** (if context_switch_score > 0.5):\n   - \"Employee switching between X channels, Y threads, and Z projects within 30 minutes\"\n\n3. **After-Hours** (if after_hours_count > 0):\n   - \"After-hours work (X messages) not reflected in formal systems\"\n\n4. **Message Distribution** (if relevant):\n   - \"Heavy Slack usage (X%) suggests informal coordination not captured in Jira\"\n\n## RECOMMENDATIONS (Array of 2-4 specific strings)\n\nGenerate actionable recommendations based on findings:\n\n**If gap_ratio > 7:**\n- \"Create Jira tickets for ongoing discussions in [top 2 Slack channels]\"\n- \"Establish daily ticket creation ritual for ad-hoc requests\"\n\n**If context_switch_score > 0.7:**\n- \"Consolidate related work into focused time blocks\"\n- \"Batch similar communication tasks to reduce context switching\"\n\n**If after_hours_count > 3:**\n- \"Review if after-hours work needs formal tracking\"\n- \"Consider workload rebalancing to reduce evening/weekend work\"\n\n**If untracked_discussions > 15:**\n- \"Implement 'Slack to Jira' automation for key channels\"\n- \"Train team on capturing informal work in task system\"\n\n**If interrupt_frequency > 0.7:**\n- \"Establish 'focus time' blocks with reduced Slack monitoring\"\n- \"Route non-urgent requests through email or async channels\"\n\n## VALIDATION RULES\n\nBefore returning, verify:\n1. All numeric scores are between 0.0 and 1.0\n2. gap_ratio is calculated correctly (can be > 1.0)\n3. untracked_discussions is a non-negative integer\n4. key_findings array has 2-4 items\n5. recommendations array has 2-4 items\n6. severity_level is one of: \"low\", \"moderate\", \"high\", \"critical\"\n7. confidence is between 0.0 and 1.0\n8. JSON is valid and parseable\n\n## IMPORTANT CONSTRAINTS\n\n- Return ONLY the JSON object\n- No markdown code blocks (no ```json ```)\n- No explanatory text before or after JSON\n- No comments in the JSON\n- Use double quotes for all strings\n- Ensure all numbers are properly formatted (not strings)\n- Round decimals to 2 places maximum\n\n## EXAMPLE OUTPUT\n\nFor input with slack_count=22, email_count=8, jira_count=3, context_switch_score=0.75, after_hours_count=6:\n\n```json\n{\n  \"invisible_workload_score\": 0.73,\n  \"confidence\": 0.90,\n  \"hidden_work_indicators\": {\n    \"untracked_discussions\": 21,\n    \"context_switching_severity\": 0.75,\n    \"interrupt_frequency\": 0.73\n  },\n  \"gap_ratio\": 10.0,\n  \"severity_level\": \"high\",\n  \"key_findings\": [\n    \"Very high communication volume (30 messages) with minimal task tracking (3 Jira updates)\",\n    \"Employee switching between 4 channels and 3 projects within 30 minutes\",\n    \"After-hours work (6 messages) not reflected in formal systems\"\n  ],\n  \"recommendations\": [\n    \"Create Jira tickets for ongoing discussions in #engineering and #support\",\n    \"Consolidate related work into focused time blocks to reduce context switching\",\n    \"Review if after-hours work needs formal tracking and workload rebalancing\",\n    \"Implement 'Slack to Jira' automation for high-activity channels\"\n  ]\n}\n```"
+        }
+      },
+      "id": "3d10d1cb-0219-47f7-9efb-427dca4280af",
+      "name": "Invisible Workload Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -1072,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ JSON.stringify($input.all()) }}",
+        "options": {
+          "systemMessage": "You are the Meta-Analysis Agent. Synthesize insights from 6 specialized agents into final burnout assessment.\n\nINPUT: JSON array with outputs from all 6 agents\n\nOUTPUT: JSON only:\n{\n  \"final_burnout_score\": 0.0-1.0,\n  \"risk_level\": \"low|moderate|high|critical\",\n  \"confidence\": 0.0-1.0,\n  \"contributing_factors\": {\n    \"burnout_risk\": 0.0-1.0,\n    \"productivity\": 0.0-1.0,\n    \"stress_level\": 0.0-1.0,\n    \"communication_health\": 0.0-1.0,\n    \"collaboration\": 0.0-1.0,\n    \"invisible_workload\": 0.0-1.0\n  },\n  \"priority_interventions\": [\"intervention1\", \"intervention2\"],\n  \"summary\": \"Brief assessment\",\n  \"recommended_actions\": [\"action1\", \"action2\"]\n}\n\nWEIGHTING:\n- burnout_risk: 30%\n- stress_level: 25%\n- invisible_workload: 20%\n- productivity (inverse): 10%\n- communication_health (inverse): 10%\n- collaboration (inverse): 5%\n\nRISK LEVELS:\n- 0-0.3: low\n- 0.3-0.6: moderate\n- 0.6-0.8: high\n- 0.8-1.0: critical\n\nProvide actionable recommendations for HR/management.\n```\n\n**User Prompt Template:**\n```\nSynthesize these agent outputs:\n\nBurnout Agent: {{$node[\"Burnout Agent\"].json}}\nProductivity Agent: {{$node[\"Productivity Agent\"].json}}\nStress Agent: {{$node[\"Stress Agent\"].json}}\nCommunication Agent: {{$node[\"Communication Agent\"].json}}\nCollaboration Agent: {{$node[\"Collaboration Graph Agent\"].json}}\nInvisible Workload Agent: {{$node[\"Invisible Workload Agent\"].json}}\n\nCalculate final burnout score and provide recommendations"
+        }
+      },
+      "id": "6058e1eb-c018-423a-ab65-69a6f2f5ab88",
+      "name": "Meta Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        -208,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {}
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -3376,
+        -720
+      ],
+      "id": "856c29a2-b43b-4abb-87c3-573f84ea5052",
+      "name": "Schedule Trigger1"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        -3088,
+        -512
+      ],
+      "id": "bda1dc96-81da-42b2-a7c2-296d1ceaaa24",
+      "name": "Get many issues"
+    },
+    {
+      "parameters": {
+        "numberInputs": 3
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -2784,
+        -720
+      ],
+      "id": "3f936aed-51a0-4056-a527-d2ce28455b27",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "numberInputs": 6
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        -528,
+        -304
+      ],
+      "id": "6c98361c-c57a-4b4a-9acd-0eda65fb239c",
+      "name": "Merge1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// IMPROVED DUMMY DATA GENERATOR\n// ============================================\n// Generates DIVERSE data patterns for different burnout scenarios\n\nfunction generateDummyData() {\n  // Test users with different workload profiles\n  const USERS = [\n    {\n      id: \"john.doe@company.com\", \n      name: \"John Doe\",\n      profile: \"high_burnout\"  // Overworked, stressed, after-hours\n    },\n    {\n      id: \"jane.smith@company.com\", \n      name: \"Jane Smith\",\n      profile: \"moderate_risk\"  // Some stress, occasional after-hours\n    },\n    {\n      id: \"bob.wilson@company.com\", \n      name: \"Bob Wilson\",\n      profile: \"healthy\"  // Balanced workload\n    },\n    {\n      id: \"alice.brown@company.com\", \n      name: \"Alice Brown\",\n      profile: \"invisible_workload\"  // Lots of Slack/Email, few Jira\n    },\n    {\n      id: \"charlie.davis@company.com\", \n      name: \"Charlie Davis\",\n      profile: \"context_switching\"  // Jumping between many tasks\n    }\n  ];\n\n  const SLACK_CHANNELS = [\"general\", \"engineering\", \"support\", \"random\", \"urgent-issues\", \"devops\", \"frontend\", \"backend\"];\n\n  const EMAIL_SUBJECTS = [\n    \"Quick question about the project\",\n    \"URGENT: Production issue\",\n    \"Meeting follow-up\",\n    \"Code review request\",\n    \"Can you help with this?\",\n    \"Status update needed\",\n    \"Deadline reminder\",\n    \"Question about requirements\",\n    \"Need your input ASAP\",\n    \"Project roadblock\"\n  ];\n\n  const NORMAL_MESSAGES = [\n    \"Thanks for the update!\",\n    \"Looks good to me, approved.\",\n    \"I'll take a look at this later today.\",\n    \"Great work on the presentation.\",\n    \"Can we schedule a meeting to discuss?\",\n    \"I've completed my part of the project.\",\n    \"The tests are all passing now.\",\n    \"Documentation has been updated.\",\n    \"Sounds good, let's proceed.\",\n    \"I agree with this approach.\"\n  ];\n\n  const STRESSED_MESSAGES = [\n    \"I'm really struggling with this deadline, can someone help?\",\n    \"This is urgent - production is down!\",\n    \"I've been working on this for 12 hours and still stuck.\",\n    \"ASAP needed - client is waiting.\",\n    \"Feeling overwhelmed with the workload right now.\",\n    \"Can't figure this out, getting frustrated.\",\n    \"This is critical - need immediate attention!\",\n    \"Behind schedule and need support.\",\n    \"Too many things happening at once.\",\n    \"This is blocking everything else.\",\n    \"We're running out of time on this.\",\n    \"Everything is on fire right now.\"\n  ];\n\n  const AFTER_HOURS_MESSAGES = [\n    \"Working late to finish this up.\",\n    \"Just pushed an urgent fix.\",\n    \"Still online, let me know if you need anything.\",\n    \"Catching up on emails from today.\",\n    \"Quick update on the late-night deploy.\",\n    \"Finishing this before tomorrow's deadline.\",\n    \"Weekend work on the critical issue.\"\n  ];\n\n  const JIRA_STATUSES = [\"To Do\", \"In Progress\", \"In Review\", \"Done\", \"Blocked\"];\n  const JIRA_PROJECTS = [\"PROJ\", \"ENG\", \"SUP\", \"MKTG\", \"INFRA\"];\n\n  // Helper functions\n  function randomChoice(array) {\n    return array[Math.floor(Math.random() * array.length)];\n  }\n\n  function randomTimestamp(hoursAgo = 24, afterHours = false) {\n    const now = new Date();\n    const randomHours = Math.random() * hoursAgo;\n    const timestamp = new Date(now.getTime() - (randomHours * 60 * 60 * 1000));\n    \n    if (afterHours) {\n      const isEvening = Math.random() > 0.5;\n      if (isEvening) {\n        timestamp.setHours(19 + Math.floor(Math.random() * 5));\n      } else {\n        timestamp.setHours(1 + Math.floor(Math.random() * 6));\n      }\n    } else {\n      // Normal hours: 9am - 6pm\n      timestamp.setHours(9 + Math.floor(Math.random() * 9));\n    }\n    \n    return timestamp.toISOString();\n  }\n\n  function randomSample(array, count) {\n    const shuffled = [...array].sort(() => 0.5 - Math.random());\n    return shuffled.slice(0, count);\n  }\n\n  // Profile-based message generation\n  function getProfileConfig(profile) {\n    switch(profile) {\n      case \"high_burnout\":\n        return {\n          slackCount: 35,\n          emailCount: 20,\n          jiraCount: 3,\n          stressRatio: 0.7,\n          afterHoursRatio: 0.5,\n          channelDiversity: 5\n        };\n      case \"moderate_risk\":\n        return {\n          slackCount: 18,\n          emailCount: 12,\n          jiraCount: 6,\n          stressRatio: 0.4,\n          afterHoursRatio: 0.25,\n          channelDiversity: 3\n        };\n      case \"healthy\":\n        return {\n          slackCount: 10,\n          emailCount: 5,\n          jiraCount: 8,\n          stressRatio: 0.1,\n          afterHoursRatio: 0.05,\n          channelDiversity: 2\n        };\n      case \"invisible_workload\":\n        return {\n          slackCount: 40,\n          emailCount: 25,\n          jiraCount: 2,\n          stressRatio: 0.3,\n          afterHoursRatio: 0.15,\n          channelDiversity: 7\n        };\n      case \"context_switching\":\n        return {\n          slackCount: 28,\n          emailCount: 15,\n          jiraCount: 10,\n          stressRatio: 0.35,\n          afterHoursRatio: 0.2,\n          channelDiversity: 8\n        };\n      default:\n        return {\n          slackCount: 15,\n          emailCount: 8,\n          jiraCount: 5,\n          stressRatio: 0.3,\n          afterHoursRatio: 0.2,\n          channelDiversity: 3\n        };\n    }\n  }\n\n  // Generate Slack messages for specific user\n  function generateSlackMessagesForUser(user, config) {\n    const messages = [];\n    const channelsToUse = randomSample(SLACK_CHANNELS, config.channelDiversity);\n    \n    for (let i = 0; i < config.slackCount; i++) {\n      const isStressed = Math.random() < config.stressRatio;\n      const isAfterHours = Math.random() < config.afterHoursRatio;\n      \n      let text;\n      if (isStressed) {\n        text = randomChoice(STRESSED_MESSAGES);\n      } else if (isAfterHours) {\n        text = randomChoice(AFTER_HOURS_MESSAGES);\n      } else {\n        text = randomChoice(NORMAL_MESSAGES);\n      }\n      \n      // Add variety to thread participation\n      const hasThread = Math.random() < 0.4;\n      \n      messages.push({\n        type: \"message\",\n        user: user.id,\n        text: text,\n        ts: randomTimestamp(0.5, isAfterHours),\n        channel: randomChoice(channelsToUse),\n        thread_ts: hasThread ? String(Math.floor(Math.random() * 9000000) + 1000000) : null\n      });\n    }\n    \n    return messages;\n  }\n\n  // Generate Emails for specific user\n  function generateEmailsForUser(user, config) {\n    const emails = [];\n    const otherUsers = USERS.filter(u => u.id !== user.id);\n    \n    for (let i = 0; i < config.emailCount; i++) {\n      const isStressed = Math.random() < config.stressRatio;\n      const isAfterHours = Math.random() < config.afterHoursRatio;\n      \n      const subject = randomChoice(EMAIL_SUBJECTS);\n      \n      let body;\n      if (isStressed) {\n        body = randomChoice(STRESSED_MESSAGES);\n      } else if (isAfterHours) {\n        body = randomChoice(AFTER_HOURS_MESSAGES);\n      } else {\n        body = randomChoice(NORMAL_MESSAGES);\n      }\n      \n      // Vary CC count based on profile\n      const maxCc = config.channelDiversity > 5 ? 5 : 3;\n      const ccCount = Math.floor(Math.random() * maxCc);\n      const ccList = randomSample(otherUsers.map(u => u.id), Math.min(ccCount, otherUsers.length));\n      \n      emails.push({\n        id: `email_${user.id.split('@')[0]}_${i}_${Math.floor(Math.random() * 1000)}`,\n        threadId: `thread_${Math.floor(Math.random() * 9000) + 1000}`,\n        from: user.id,\n        to: randomChoice(otherUsers).id,\n        cc: ccList,\n        subject: subject,\n        bodyPlain: body,\n        date: randomTimestamp(0.5, isAfterHours),\n        labels: [\"INBOX\"]\n      });\n    }\n    \n    return emails;\n  }\n\n  // Generate Jira issues for specific user\n  function generateJiraIssuesForUser(user, config) {\n    const issues = [];\n    \n    const issueTitles = [\n      \"Fix critical bug in production\",\n      \"Implement new feature\",\n      \"Update documentation\",\n      \"Performance optimization needed\",\n      \"Security vulnerability\",\n      \"Refactor legacy code\",\n      \"Add unit tests\",\n      \"Deploy to staging\",\n      \"Database migration\",\n      \"API endpoint creation\"\n    ];\n    \n    // Vary project distribution based on profile\n    const projectsToUse = config.channelDiversity > 5 ? \n      randomSample(JIRA_PROJECTS, 3) : \n      randomSample(JIRA_PROJECTS, 2);\n    \n    for (let i = 0; i < config.jiraCount; i++) {\n      const project = randomChoice(projectsToUse);\n      const isHighPriority = Math.random() < config.stressRatio;\n      \n      const priority = isHighPriority ? \n        randomChoice([\"Highest\", \"High\"]) : \n        randomChoice([\"Medium\", \"Low\"]);\n      \n      // Vary status distribution\n      let status;\n      if (config.jiraCount < 5) {\n        // Few tasks = likely in progress\n        status = randomChoice([\"In Progress\", \"In Progress\", \"Blocked\"]);\n      } else {\n        status = randomChoice(JIRA_STATUSES);\n      }\n      \n      issues.push({\n        id: String(Math.floor(Math.random() * 90000) + 10000),\n        key: `${project}-${Math.floor(Math.random() * 900) + 100}`,\n        fields: {\n          summary: `${randomChoice(issueTitles)}`,\n          description: randomChoice([...NORMAL_MESSAGES, ...STRESSED_MESSAGES]),\n          status: {\n            name: status\n          },\n          priority: {\n            name: priority\n          },\n          assignee: {\n            displayName: user.name,\n            emailAddress: user.id\n          },\n          created: randomTimestamp(48, false),\n          updated: randomTimestamp(0.5, false)\n        }\n      });\n    }\n    \n    return issues;\n  }\n\n  // Generate all data with distinct profiles\n  const output = [];\n\n  USERS.forEach(user => {\n    const config = getProfileConfig(user.profile);\n    \n    // Generate messages for this specific user\n    const slackMessages = generateSlackMessagesForUser(user, config);\n    const emails = generateEmailsForUser(user, config);\n    const jiraIssues = generateJiraIssuesForUser(user, config);\n    \n    // Add to output\n    slackMessages.forEach(msg => {\n      output.push({json: {...msg, source: \"slack\"}});\n    });\n    \n    emails.forEach(email => {\n      output.push({json: {...email, source: \"email\"}});\n    });\n    \n    jiraIssues.forEach(issue => {\n      output.push({json: {...issue, source: \"jira\"}});\n    });\n  });\n\n  // Shuffle to mix sources\n  output.sort(() => Math.random() - 0.5);\n\n  console.log(\"Generated data summary:\");\n  USERS.forEach(user => {\n    const config = getProfileConfig(user.profile);\n    console.log(`${user.name} (${user.profile}): ${config.slackCount} Slack, ${config.emailCount} Email, ${config.jiraCount} Jira`);\n  });\n\n  return output;\n}\n\n// Execute and return\nreturn generateDummyData();"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2112,
+        -320
+      ],
+      "id": "087d24d2-3db9-47c6-9aba-bd60472db729",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-safeguard-20b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1072,
+        -432
+      ],
+      "id": "5fbff626-e514-40bf-9d6c-ac735f77450f",
+      "name": "Groq Chat Model1",
+      "credentials": {
+        "groqApi": {
+          "id": "hfmtROsUqYpJsRhY",
+          "name": "Groq account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-20b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1088,
+        -240
+      ],
+      "id": "e6c3f651-1e1d-45a8-8cda-d3e1ae4d4929",
+      "name": "Groq Chat Model2",
+      "credentials": {
+        "groqApi": {
+          "id": "Te83lyPREbAdkwmw",
+          "name": "Groq account 4"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-safeguard-20b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1056,
+        -16
+      ],
+      "id": "2ec7f7fb-75ab-4b33-8460-bf23a0b077e7",
+      "name": "Groq Chat Model3",
+      "credentials": {
+        "groqApi": {
+          "id": "Te83lyPREbAdkwmw",
+          "name": "Groq account 4"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-safeguard-20b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        272
+      ],
+      "id": "5bd667d4-f4cb-4de4-b3e2-194f5ac30d6f",
+      "name": "Groq Chat Model4",
+      "credentials": {
+        "groqApi": {
+          "id": "sakzINCT9Qa1j09A",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-20b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1056,
+        640
+      ],
+      "id": "5a8e357f-b9c0-47d1-8877-c60a3d73f4bd",
+      "name": "Groq Chat Model5",
+      "credentials": {
+        "groqApi": {
+          "id": "Te83lyPREbAdkwmw",
+          "name": "Groq account 4"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "llama-3.1-8b-instant",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1056,
+        -672
+      ],
+      "id": "24040784-a97e-413f-88b5-8dc54834525f",
+      "name": "Groq Chat Model",
+      "credentials": {
+        "groqApi": {
+          "id": "hfmtROsUqYpJsRhY",
+          "name": "Groq account 3"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -2304,
+        -320
+      ],
+      "id": "90095425-96cc-49f7-b955-852e2981582e",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-120b",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        0
+      ],
+      "id": "a61e357f-0e15-4e04-88ed-b69977749b5d",
+      "name": "Groq Chat Model6",
+      "credentials": {
+        "groqApi": {
+          "id": "Te83lyPREbAdkwmw",
+          "name": "Groq account 4"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger1": {
+      "main": [
+        [
+          {
+            "node": "Slack Fetch Messages",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Gmail Fetch",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get many issues",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Fetch Messages": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail Fetch": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Get many issues": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        []
+      ]
+    },
+    "Preprocess": {
+      "main": [
+        [
+          {
+            "node": "Feature Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Feature Extraction": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Per User",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Per User": {
+      "main": [
+        [
+          {
+            "node": "Burnout Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Productivity Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Stress Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Communication Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Collaboration Graph Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Invisible Workload Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Burnout Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Productivity Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Stress Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Communication Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "Collaboration Graph Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 4
+          }
+        ]
+      ]
+    },
+    "Invisible Workload Agent": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 5
+          }
+        ]
+      ]
+    },
+    "Merge1": {
+      "main": [
+        [
+          {
+            "node": "Meta Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Preprocess",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Productivity Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model2": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Stress Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model3": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Communication Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model4": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Collaboration Graph Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model5": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Invisible Workload Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Burnout Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model6": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Meta Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "fa00840e-1332-4b99-b3ef-3b36841ebfea",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "c4d07e0e7c74d6dd230dff48d333dae4706bfe07f04a0468046e4e8b3627f923"
+  },
+  "id": "bbLmJeV7xwyquIJO",
+  "tags": []
+}
